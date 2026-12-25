@@ -1,13 +1,14 @@
 {
   "manifest_version": 3,
   "name": "OTL — Помощник звонков",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "minimum_chrome_version": "135",
   "permissions": [
     "storage",
     "notifications",
     "scripting",
-    "nativeMessaging"
+    "nativeMessaging",
+    "alarms"
   ],
   "host_permissions": [
     "https://prod.otl.media/*"

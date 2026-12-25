@@ -86,3 +86,20 @@ function writeLog(event,detail=""){
   debugLog.push(line);await chrome.storage.local.set({debugLog:debugLog.slice(-2000)});
  }).catch(console.warn);
 }
+
+const CLEANUP_ALARM="otl-recording-cleanup";
+async function cleanupRecordings(){
+ const today=new Date();today.setHours(0,0,0,0);
+ try{
+  const result=await requestNative({kind:"cleanup",before:today.getTime()});
+  if(!result.ok)throw Error(result.error);
+  if(result.deleted)writeLog("recordings_cleaned",String(result.deleted));
+ }catch(error){writeLog("cleanup_error",error.message)}
+}
+async function scheduleCleanup(){
+ await chrome.alarms.create(CLEANUP_ALARM,{periodInMinutes:10});
+ await cleanupRecordings();
+}
+chrome.runtime.onInstalled.addListener(scheduleCleanup);
+chrome.runtime.onStartup.addListener(scheduleCleanup);
+chrome.alarms.onAlarm.addListener(alarm=>{if(alarm.name===CLEANUP_ALARM)cleanupRecordings()});

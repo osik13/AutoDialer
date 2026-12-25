@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Text;
-using System.Threading;
 using System.Web.Script.Serialization;
 
 internal static class Logger
@@ -46,26 +45,25 @@ internal static class Logger
         output.Flush();
     }
 
-    private static void Cleanup()
+    private static int Cleanup(DateTime cutoff)
     {
+        int deleted = 0;
         lock (CleanupLock)
         {
             Directory.CreateDirectory(Recordings);
-            Directory.CreateDirectory(Pending);
-            DateTime cutoff = DateTime.UtcNow.AddHours(-24);
             foreach (string file in Directory.GetFiles(Recordings, "*.mp3"))
             {
-                try { if (File.GetLastWriteTimeUtc(file) <= cutoff) File.Delete(file); }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
-            }
-            foreach (string file in Directory.GetFiles(Pending))
-            {
-                try { if (File.GetLastWriteTimeUtc(file) <= cutoff) File.Delete(file); }
+                DateTime recorded;
+                string stem = Path.GetFileNameWithoutExtension(file);
+                if (stem.Length < 23) continue;
+                string name = stem.Substring(0, 23);
+                if (!DateTime.TryParseExact(name, "yyyy-MM-dd_HH-mm-ss-fff", CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out recorded)) continue;
+                try { if (recorded.ToUniversalTime() < cutoff) { File.Delete(file); deleted++; } }
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
             }
         }
+        return deleted;
     }
 
     private static void DeletePending(string id)
@@ -93,7 +91,8 @@ internal static class Logger
             if (!long.TryParse(Text(data, "startedAt"), NumberStyles.Integer, CultureInfo.InvariantCulture, out milliseconds)) throw new ArgumentException("Invalid recording time");
             DateTime started = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(milliseconds);
             if (started < DateTime.UtcNow.AddDays(-1) || started > DateTime.UtcNow.AddMinutes(5)) throw new ArgumentException("Recording time out of range");
-            Cleanup();
+            Directory.CreateDirectory(Pending);
+            Directory.CreateDirectory(Recordings);
             using (File.Create(input)) { }
             Sessions[id] = started;
             return "";
@@ -137,9 +136,6 @@ internal static class Logger
 
     private static void Main(string[] args)
     {
-        Cleanup();
-        if (args.Length > 0 && args[0] == "--cleanup") return;
-        using (var timer = new Timer(delegate { try { Cleanup(); } catch { } }, null, TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(10)))
         using (Stream input = Console.OpenStandardInput())
         using (Stream output = Console.OpenStandardOutput())
         {
@@ -155,7 +151,15 @@ internal static class Logger
                 {
                     var data = Json.Deserialize<Dictionary<string, object>>(Utf8.GetString(payload));
                     request = Text(data, "requestId");
-                    if (Text(data, "kind") == "recording")
+                    if (Text(data, "kind") == "cleanup")
+                    {
+                        long milliseconds;
+                        if (!long.TryParse(Text(data, "before"), out milliseconds)) throw new ArgumentException("Invalid cleanup date");
+                        DateTime cutoff = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(milliseconds);
+                        if (cutoff != DateTime.Today.ToUniversalTime()) throw new ArgumentException("Cleanup must use today's local midnight");
+                        Reply(output, new { ok = true, requestId = request, deleted = Cleanup(cutoff) });
+                    }
+                    else if (Text(data, "kind") == "recording")
                     {
                         string file = Recording(data);
                         Reply(output, new { ok = true, requestId = request, file = file });
