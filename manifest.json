@@ -1,0 +1,46 @@
+{
+  "manifest_version": 3,
+  "name": "OTL — Помощник звонков",
+  "version": "0.2.0",
+  "minimum_chrome_version": "135",
+  "permissions": [
+    "storage",
+    "notifications",
+    "scripting",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "https://prod.otl.media/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://prod.otl.media/*"
+      ],
+      "js": [
+        "audio.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://prod.otl.media/*"
+      ],
+      "js": [
+        "panel.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "icons": {
+    "128": "icon.png"
+  },
+  "action": {
+    "default_title": "Показать панель OTL",
+    "default_icon": "icon.png"
+  }
+}

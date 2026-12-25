@@ -1,0 +1,6 @@
+/логи.txt
+/записи/
+/native/pending/
+/native/host.json
+/native/*.exe
+/native/cleanup.ps1

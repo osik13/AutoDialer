@@ -1,0 +1,176 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+
+internal static class Logger
+{
+    private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+    private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false);
+    private static readonly string Root = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ".."));
+    private static readonly string LogPath = Path.Combine(Root, "логи.txt");
+    private static readonly string Recordings = Path.Combine(Root, "записи");
+    private static readonly string Pending = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "pending");
+    private static readonly string Ffmpeg = @"C:\Program Files\ffmpeg\bin\ffmpeg.exe";
+    private static readonly Dictionary<string, DateTime> Sessions = new Dictionary<string, DateTime>();
+    private static readonly object CleanupLock = new object();
+
+    private static bool ReadExactly(Stream stream, byte[] bytes)
+    {
+        int offset = 0;
+        while (offset < bytes.Length)
+        {
+            int count = stream.Read(bytes, offset, bytes.Length - offset);
+            if (count == 0) return false;
+            offset += count;
+        }
+        return true;
+    }
+
+    private static string Text(Dictionary<string, object> data, string key)
+    {
+        object result;
+        return data.TryGetValue(key, out result) && result != null ? Convert.ToString(result, CultureInfo.InvariantCulture) : "";
+    }
+
+    private static void Reply(Stream output, object value)
+    {
+        byte[] bytes = Utf8.GetBytes(Json.Serialize(value));
+        byte[] length = BitConverter.GetBytes(bytes.Length);
+        output.Write(length, 0, length.Length);
+        output.Write(bytes, 0, bytes.Length);
+        output.Flush();
+    }
+
+    private static void Cleanup()
+    {
+        lock (CleanupLock)
+        {
+            Directory.CreateDirectory(Recordings);
+            Directory.CreateDirectory(Pending);
+            DateTime cutoff = DateTime.UtcNow.AddHours(-24);
+            foreach (string file in Directory.GetFiles(Recordings, "*.mp3"))
+            {
+                try { if (File.GetLastWriteTimeUtc(file) <= cutoff) File.Delete(file); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            foreach (string file in Directory.GetFiles(Pending))
+            {
+                try { if (File.GetLastWriteTimeUtc(file) <= cutoff) File.Delete(file); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+    }
+
+    private static void DeletePending(string id)
+    {
+        foreach (string extension in new[] { ".webm", ".mp3" })
+        {
+            string path = Path.Combine(Pending, id + extension);
+            if (File.Exists(path)) File.Delete(path);
+        }
+        Sessions.Remove(id);
+    }
+
+    private static string Recording(Dictionary<string, object> data)
+    {
+        Guid guid;
+        if (!Guid.TryParse(Text(data, "id"), out guid)) throw new ArgumentException("Invalid recording id");
+        string id = guid.ToString("N");
+        string input = Path.Combine(Pending, id + ".webm");
+        string output = Path.Combine(Pending, id + ".mp3");
+        string action = Text(data, "action");
+        if (action == "discard") { DeletePending(id); return ""; }
+        if (action == "begin")
+        {
+            long milliseconds;
+            if (!long.TryParse(Text(data, "startedAt"), NumberStyles.Integer, CultureInfo.InvariantCulture, out milliseconds)) throw new ArgumentException("Invalid recording time");
+            DateTime started = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(milliseconds);
+            if (started < DateTime.UtcNow.AddDays(-1) || started > DateTime.UtcNow.AddMinutes(5)) throw new ArgumentException("Recording time out of range");
+            Cleanup();
+            using (File.Create(input)) { }
+            Sessions[id] = started;
+            return "";
+        }
+        DateTime time;
+        if (!Sessions.TryGetValue(id, out time)) throw new ArgumentException("Recording session is missing");
+        if (action == "chunk")
+        {
+            byte[] chunk = Convert.FromBase64String(Text(data, "data"));
+            if (chunk.Length > 30000) throw new ArgumentException("Recording chunk too large");
+            using (FileStream stream = new FileStream(input, FileMode.Append, FileAccess.Write, FileShare.Read)) stream.Write(chunk, 0, chunk.Length);
+            return "";
+        }
+        if (action != "end") throw new ArgumentException("Unknown recording action");
+        try
+        {
+            if (new FileInfo(input).Length == 0) throw new IOException("Empty recording");
+            var info = new ProcessStartInfo
+            {
+                FileName = Ffmpeg,
+                Arguments = "-hide_banner -loglevel error -nostdin -y -i \"" + input + "\" -vn -ac 1 -codec:a libmp3lame -b:a 64k \"" + output + "\"",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardError = true
+            };
+            using (Process process = Process.Start(info))
+            {
+                string error = process.StandardError.ReadToEnd();
+                process.WaitForExit();
+                if (process.ExitCode != 0) throw new IOException("MP3 conversion failed: " + error);
+            }
+            string name = time.ToLocalTime().ToString("yyyy-MM-dd_HH-mm-ss-fff", CultureInfo.InvariantCulture);
+            string destination = Path.Combine(Recordings, name + ".mp3");
+            if (File.Exists(destination)) destination = Path.Combine(Recordings, name + "_" + id.Substring(0, 8) + ".mp3");
+            File.Move(output, destination);
+            File.SetLastWriteTimeUtc(destination, time);
+            return Path.GetFileName(destination);
+        }
+        finally { DeletePending(id); }
+    }
+
+    private static void Main(string[] args)
+    {
+        Cleanup();
+        if (args.Length > 0 && args[0] == "--cleanup") return;
+        using (var timer = new Timer(delegate { try { Cleanup(); } catch { } }, null, TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(10)))
+        using (Stream input = Console.OpenStandardInput())
+        using (Stream output = Console.OpenStandardOutput())
+        {
+            byte[] header = new byte[4];
+            while (ReadExactly(input, header))
+            {
+                int size = BitConverter.ToInt32(header, 0);
+                if (size <= 0 || size > 65536) return;
+                byte[] payload = new byte[size];
+                if (!ReadExactly(input, payload)) return;
+                string request = null;
+                try
+                {
+                    var data = Json.Deserialize<Dictionary<string, object>>(Utf8.GetString(payload));
+                    request = Text(data, "requestId");
+                    if (Text(data, "kind") == "recording")
+                    {
+                        string file = Recording(data);
+                        Reply(output, new { ok = true, requestId = request, file = file });
+                    }
+                    else
+                    {
+                        string line = Text(data, "line").Replace("\r", " ").Replace("\n", " ");
+                        if (line.Length == 0 || line.Length > 1200) throw new ArgumentException("Invalid log line");
+                        using (var file = new FileStream(LogPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
+                        using (var writer = new StreamWriter(file, Utf8)) writer.WriteLine(line);
+                        Reply(output, new { ok = true });
+                    }
+                }
+                catch (Exception error) { Reply(output, new { ok = false, requestId = request, error = error.Message }); }
+            }
+        }
+    }
+}
