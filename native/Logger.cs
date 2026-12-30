@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Web.Script.Serialization;
 
@@ -12,11 +13,28 @@ internal static class Logger
     private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false);
     private static readonly string Root = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ".."));
     private static readonly string LogPath = Path.Combine(Root, "логи.txt");
+    private static readonly string FeedbackPath = Path.Combine(Root, "проверки.jsonl");
     private static readonly string Recordings = Path.Combine(Root, "записи");
     private static readonly string Pending = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "pending");
     private static readonly string Ffmpeg = @"C:\Program Files\ffmpeg\bin\ffmpeg.exe";
     private static readonly Dictionary<string, DateTime> Sessions = new Dictionary<string, DateTime>();
     private static readonly object CleanupLock = new object();
+    private static readonly object LogLock = new object();
+
+    private static void AppendLog(string line)
+    {
+        lock (LogLock)
+        {
+            using (var file = new FileStream(LogPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
+            using (var writer = new StreamWriter(file, Utf8)) writer.WriteLine(line);
+        }
+    }
+
+    private static void OutputLog(string eventName, string detail)
+    {
+        try { AppendLog(DateTime.Now.ToString("dd.MM.yyyy, HH:mm:ss", CultureInfo.InvariantCulture) + " | " + eventName + " | " + detail); }
+        catch (IOException) { }
+    }
 
     private static bool ReadExactly(Stream stream, byte[] bytes)
     {
@@ -43,6 +61,21 @@ internal static class Logger
         output.Write(length, 0, length.Length);
         output.Write(bytes, 0, bytes.Length);
         output.Flush();
+    }
+
+    private static void SaveFeedback(Dictionary<string, object> data)
+    {
+        Guid callId;
+        if (!Guid.TryParse(Text(data, "callId"), out callId)) throw new ArgumentException("Invalid call id");
+        string eventName = Text(data, "event");
+        if (!new[] { "proposal", "review", "final", "audio", "hangup_proposal", "hangup_review", "manual_label" }.Contains(eventName)) throw new ArgumentException("Invalid feedback event");
+        var entry = new { at = DateTime.UtcNow.ToString("o"), callId = callId.ToString(), eventId = Text(data, "eventId"), eventName = eventName,
+            proposal = Text(data, "proposal"), decision = Text(data, "decision"), actual = Text(data, "actual"),
+            transcript = Text(data, "transcript"), basis = Text(data, "basis"), similarity = Text(data, "similarity"), support = Text(data, "support"), file = Text(data, "file"), seconds = Text(data, "seconds") };
+        long previousLength = File.Exists(FeedbackPath) ? new FileInfo(FeedbackPath).Length : 0;
+        string line = Json.Serialize(entry);
+        File.AppendAllText(FeedbackPath, line + Environment.NewLine, Utf8);
+        LearningHistory.FeedbackAppended(FeedbackPath, line, previousLength);
     }
 
     private static int Cleanup(DateTime cutoff)
@@ -143,7 +176,7 @@ internal static class Logger
             while (ReadExactly(input, header))
             {
                 int size = BitConverter.ToInt32(header, 0);
-                if (size <= 0 || size > 65536) return;
+                if (size <= 0 || size > 1048576) return;
                 byte[] payload = new byte[size];
                 if (!ReadExactly(input, payload)) return;
                 string request = null;
@@ -159,6 +192,19 @@ internal static class Logger
                         if (cutoff != DateTime.Today.ToUniversalTime()) throw new ArgumentException("Cleanup must use today's local midnight");
                         Reply(output, new { ok = true, requestId = request, deleted = Cleanup(cutoff) });
                     }
+                    else if (Text(data, "kind") == "output")
+                        Reply(output, OutputSessions.Handle(data, request, OutputLog));
+                    else if (Text(data, "kind") == "voice-library")
+                        Reply(output, VoiceLibrary.Handle(data, request));
+                    else if (Text(data, "kind") == "voice")
+                        Reply(output, VoiceSessions.Handle(data, request));
+                    else if (Text(data, "kind") == "learning")
+                        Reply(output, new { ok = true, requestId = request, examples = LearningHistory.GetExamples(FeedbackPath) });
+                    else if (Text(data, "kind") == "feedback")
+                    {
+                        SaveFeedback(data);
+                        Reply(output, new { ok = true, requestId = request });
+                    }
                     else if (Text(data, "kind") == "recording")
                     {
                         string file = Recording(data);
@@ -168,8 +214,7 @@ internal static class Logger
                     {
                         string line = Text(data, "line").Replace("\r", " ").Replace("\n", " ");
                         if (line.Length == 0 || line.Length > 1200) throw new ArgumentException("Invalid log line");
-                        using (var file = new FileStream(LogPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
-                        using (var writer = new StreamWriter(file, Utf8)) writer.WriteLine(line);
+                        AppendLog(line);
                         Reply(output, new { ok = true });
                     }
                 }

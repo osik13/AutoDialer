@@ -6,7 +6,7 @@
  },true);
  const send=(type,data={})=>document.dispatchEvent(new CustomEvent("otl-audio",{detail:{type,...data}}));
  const pcs=new Set(), originals=new Map();
- let ctx,out,gain,source,remote,rec,armed=false,listening=false,epoch=0,volume=.65,recordingSession=null;
+ let ctx,out,gain,source,remote,rec,armed=false,listening=false,epoch=0,volume=.65,recordingSession=null,manualPlayback=false,playbackEpoch=0,mutePromise=null,restorePromise=null;
  const Native=window.RTCPeerConnection;
  if(Native){
   const Wrapped=new Proxy(Native,{construct(target,args,newTarget){
@@ -18,26 +18,59 @@
   window.RTCPeerConnection=Wrapped;
   if(window.webkitRTCPeerConnection===Native)window.webkitRTCPeerConnection=Wrapped;
  }
- async function prepare(){
-  if(!ctx){ctx=new AudioContext();out=ctx.createMediaStreamDestination();gain=ctx.createGain();gain.gain.value=volume;gain.connect(ctx.destination)}
-  await ctx.resume();
+ const voiceBuffers=new Map();
+ function ensureContext(){if(!ctx||ctx.state==="closed"){ctx=new AudioContext({sinkId:{type:"none"}});out=ctx.createMediaStreamDestination();gain=ctx.createGain();gain.gain.value=volume;gain.connect(ctx.destination)}}
+ async function prepare(){ensureContext();await ctx.resume()}
+ function activatePlayback(){
+  ensureContext();
+  ctx.resume().catch(error=>send("error",{message:error.message}));
  }
- async function mute(){
-  if(!armed||!out)return false;
-  const senders=[...pcs].filter(p=>!["closed","failed"].includes(p.connectionState)).flatMap(p=>p.getSenders()).filter(s=>s.track?.kind==="audio");
-  for(const s of senders){
-   if(originals.has(s))continue;
-   const track=s.track; originals.set(s,track);
-   try{await s.replaceTrack(out.stream.getAudioTracks()[0]);if(!armed){await s.replaceTrack(track);originals.delete(s)}}catch(e){originals.delete(s);throw e}
-  }
-  return senders.length>0;
+ function voiceBuffer(d){
+  ensureContext();
+  const key=d.voiceKey;
+  if(key!==undefined&&voiceBuffers.has(key))return voiceBuffers.get(key);
+  const decoded=ctx.decodeAudioData(d.data.slice(0));
+  if(key!==undefined){voiceBuffers.set(key,decoded);decoded.catch(()=>{if(voiceBuffers.get(key)===decoded)voiceBuffers.delete(key)})}
+  return decoded;
+ }
+ const routingEnabled=()=>armed||manualPlayback;
+ function mute(){
+  if(!routingEnabled()||!out)return Promise.resolve(false);
+  if(restorePromise)return restorePromise.then(()=>mute());
+  if(mutePromise)return mutePromise;
+  mutePromise=(async()=>{
+   const outputTrack=out.stream.getAudioTracks()[0];
+   const senders=[...pcs].filter(p=>!["closed","failed"].includes(p.connectionState)).flatMap(p=>p.getSenders()).filter(s=>s.track?.kind==="audio"&&s.track.readyState==="live");
+   for(const sender of senders){
+    if(!routingEnabled())break;
+    if(sender.track===outputTrack)continue;
+    const track=sender.track;originals.set(sender,track);
+    try{
+     await sender.replaceTrack(outputTrack);
+     if(!routingEnabled()){await sender.replaceTrack(track);originals.delete(sender)}
+    }catch(error){originals.delete(sender);throw error}
+   }
+   return routingEnabled()&&senders.some(sender=>sender.track===outputTrack);
+  })().finally(()=>{mutePromise=null});
+  return mutePromise;
+ }
+ function restoreSenders(){
+  if(restorePromise)return restorePromise;
+  restorePromise=(async()=>{
+   if(mutePromise)await mutePromise.catch(()=>{});
+   for(const [sender,track] of originals){
+    if(routingEnabled())break;
+    try{await sender.replaceTrack(track);originals.delete(sender)}catch{}
+   }
+  })().finally(()=>{restorePromise=null});
+  return restorePromise;
  }
  function stopSound(){if(source){try{source.stop()}catch{}source.disconnect();source=null}}
+ function endManualPlayback(){if(manualPlayback){manualPlayback=false;if(!armed)restoreSenders().catch(()=>{})}}
+ function cancelPlayback(){playbackEpoch++;stopSound();endManualPlayback()}
  function stopListening(abort=false){listening=false;if(rec){const r=rec;rec=null;try{abort?r.abort():r.stop()}catch{}}}
  async function restore(){
-  armed=false;epoch++;stopSound();stopListening(true);
-  for(const [sender,track] of originals){try{await sender.replaceTrack(track)}catch{}}
-  originals.clear();
+  armed=false;epoch++;cancelPlayback();stopListening(true);await restoreSenders();
  }
  function recognize(){
   if(!listening||rec)return;
@@ -103,11 +136,51 @@
     case "listen":listening=true;recognize();break;
     case "call-record-start":await startCallRecording(d.id);break;
     case "call-record-stop":stopCallRecording(d.id);break;
-    case "finish":stopSound();stopListening();break;
-    case "play":{const token=epoch;await prepare();const b=await ctx.decodeAudioData(d.data.slice(0));if(!armed||token!==epoch)return;if(!await mute())throw Error("Исходящий WebRTC-канал не найден");if(!armed||token!==epoch)return;stopSound();source=ctx.createBufferSource();source.buffer=b;source.connect(out);source.connect(gain);source.start();send("playing");break}
-    case "preview":{await prepare();const b=await ctx.decodeAudioData(d.data.slice(0));const s=ctx.createBufferSource();s.buffer=b;s.connect(gain);s.start();break}
+    case "finish":cancelPlayback();stopListening();break;
+    case "stop-playback":cancelPlayback();break;
+    case "invalidate-voice":voiceBuffers.delete(d.voiceKey);break;
+    case "play":
+    case "play-phrase":{
+     const manual=d.type==="play-phrase";
+     if(!manual&&manualPlayback)break;
+     if(manual)manualPlayback=true;
+     const token=epoch,playback=++playbackEpoch;
+     const active=()=>token===epoch&&playback===playbackEpoch&&(manual?manualPlayback:armed&&!manualPlayback);
+     try{
+      stopSound();activatePlayback();
+      let buffer;
+      try{buffer=await voiceBuffer(d)}catch(error){
+       if(!active())return;
+       if(manual)endManualPlayback();
+       if(d.voiceKey!==undefined)send("voice-invalid",{key:d.voiceKey,id:d.phraseId,message:error.message});
+       if(!manual)throw error;
+       break;
+      }
+      if(!active())return;
+      let senderReady=await mute();
+      for(let attempt=0;manual&&!senderReady&&attempt<10&&active();attempt++){
+       await new Promise(resolve=>setTimeout(resolve,100));senderReady=await mute();
+      }
+      if(!active())return;
+      if(!senderReady)throw Error("Исходящий WebRTC-канал не найден");
+      stopSound();refreshCallRecording();
+      source=ctx.createBufferSource();const playingSource=source;
+      source.buffer=buffer;source.connect(out);source.connect(gain);
+      source.onended=()=>{
+       if(source!==playingSource||!active())return;
+       source.disconnect();source=null;
+       if(manual){endManualPlayback();send("phrase-ended",{id:d.phraseId})}
+      };
+      source.start();send("playing");send("voice-playback-started",{key:d.voiceKey,duration:buffer.duration,state:ctx.state});break;
+     }catch(error){
+      if(!active())return;
+      if(manual){endManualPlayback();send("phrase-error",{id:d.phraseId,message:error.message});break}
+      throw error;
+     }
+    }
+
    }
   }catch(e){send("error",{message:e.message})}
  });
- setInterval(()=>{if(armed)mute().catch(e=>send("error",{message:e.message}));if(listening)recognize();if(recordingSession)refreshCallRecording()},250);
+ setInterval(()=>{if(routingEnabled())mute().catch(e=>send("error",{message:e.message}));if(listening)recognize();if(recordingSession)refreshCallRecording()},250);
 })();

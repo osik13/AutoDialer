@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "OTL — Помощник звонков",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "minimum_chrome_version": "135",
   "permissions": [
     "storage",
@@ -11,7 +11,7 @@
     "alarms"
   ],
   "host_permissions": [
-    "https://prod.otl.media/*"
+    "https://otl.media/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -19,7 +19,7 @@
   "content_scripts": [
     {
       "matches": [
-        "https://prod.otl.media/*"
+        "https://otl.media/*"
       ],
       "js": [
         "audio.js"
@@ -29,9 +29,13 @@
     },
     {
       "matches": [
-        "https://prod.otl.media/*"
+        "https://otl.media/*"
       ],
       "js": [
+        "learning.js",
+        "voice-recorder.js",
+        "voice-player.js",
+        "voice-library.js",
         "panel.js"
       ],
       "run_at": "document_idle"
